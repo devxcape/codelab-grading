@@ -47,40 +47,61 @@ jobs:
             exit 1
           fi
 
-      - name: Pedir token OIDC
-        id: oidc
-        run: |
-          set -e
-          TOKEN=$(curl -sf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${EDUXCAPE_OIDC_AUDIENCE}" | jq -r '.value')
-          if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ]; then
-            echo "No se pudo obtener el token OIDC" >&2
-            exit 1
-          fi
-          echo "::add-mask::$TOKEN"
-          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
-
-      - name: Buscar la prueba asignada
+      # Reintenta con backoff en vez de fallar al primer 404 (2026-12-18) -- el push puede
+      # llegar antes de que el estudiante entregue el link en el LMS (lo que crea el registro
+      # que este endpoint busca), y antes de este cambio ese 404 era definitivo: la entrega
+      # quedaba atascada en "Evaluando" para siempre sin que nadie se enterara. Pide un token
+      # OIDC fresco en cada intento (el token de GitHub vive ~5 min, no alcanza para un solo
+      # token a través de todo el reintento). Sigue corriendo en el runner del repo del
+      # ESTUDIANTE -- nunca gasta minutos de un repo propio, solo extiende un poco este job.
+      - name: Esperar a que la entrega exista y buscar la prueba asignada
         id: lookup
         env:
           CHALLENGE_ID: ${{ inputs.challenge_id }}
-          TOKEN: ${{ steps.oidc.outputs.token }}
         run: |
           set -e
-          HTTP_CODE=$(curl -s -o /tmp/lookup.json -w "%{http_code}" \
-            -H "Authorization: Bearer ${TOKEN}" \
-            "${EDUXCAPE_API_BASE}/api/challenges/github-actions/lookup?challengeId=${CHALLENGE_ID}")
-          if [ "$HTTP_CODE" != "200" ]; then
-            echo "El backend respondió ${HTTP_CODE} al buscar la prueba asignada." >&2
-            cat /tmp/lookup.json >&2
-            exit 1
-          fi
-          SUBMISSION_ID=$(jq -r '.submissionId' /tmp/lookup.json)
-          if [ -z "$SUBMISSION_ID" ] || [ "$SUBMISSION_ID" = "null" ]; then
-            echo "Respuesta de lookup sin submissionId" >&2
-            exit 1
-          fi
-          echo "submission_id=${SUBMISSION_ID}" >> "$GITHUB_OUTPUT"
+          MAX_WAIT_SECONDS=180
+          POLL_INTERVAL_SECONDS=15
+          ELAPSED=0
+          while true; do
+            TOKEN=$(curl -sf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${EDUXCAPE_OIDC_AUDIENCE}" | jq -r '.value')
+            if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ]; then
+              echo "No se pudo obtener el token OIDC" >&2
+              exit 1
+            fi
+            echo "::add-mask::$TOKEN"
+
+            HTTP_CODE=$(curl -s -o /tmp/lookup.json -w "%{http_code}" \
+              -H "Authorization: Bearer ${TOKEN}" \
+              "${EDUXCAPE_API_BASE}/api/challenges/github-actions/lookup?challengeId=${CHALLENGE_ID}")
+
+            if [ "$HTTP_CODE" = "200" ]; then
+              SUBMISSION_ID=$(jq -r '.submissionId' /tmp/lookup.json)
+              if [ -z "$SUBMISSION_ID" ] || [ "$SUBMISSION_ID" = "null" ]; then
+                echo "Respuesta de lookup sin submissionId" >&2
+                exit 1
+              fi
+              echo "submission_id=${SUBMISSION_ID}" >> "$GITHUB_OUTPUT"
+              break
+            fi
+
+            if [ "$HTTP_CODE" != "404" ]; then
+              echo "El backend respondió ${HTTP_CODE} al buscar la prueba asignada." >&2
+              cat /tmp/lookup.json >&2
+              exit 1
+            fi
+
+            if [ "$ELAPSED" -ge "$MAX_WAIT_SECONDS" ]; then
+              echo "Pasaron ${MAX_WAIT_SECONDS}s y seguimos sin encontrar tu entrega en el LMS para este reto." >&2
+              echo "Confirma que ya entregaste el link del repositorio en el reto (en eduxcape.app), y volvé a hacer push." >&2
+              exit 1
+            fi
+
+            echo "Todavía no encontramos tu entrega en el LMS -- reintentando en ${POLL_INTERVAL_SECONDS}s (${ELAPSED}/${MAX_WAIT_SECONDS}s transcurridos)..."
+            sleep "$POLL_INTERVAL_SECONDS"
+            ELAPSED=$((ELAPSED + POLL_INTERVAL_SECONDS))
+          done
 
       - name: Subir el contenido de la prueba como artifact
         uses: actions/upload-artifact@v4
